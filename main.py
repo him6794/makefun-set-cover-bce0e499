@@ -252,6 +252,7 @@ def solve_component(n, sets):
         return ub
 
     # Precompute neighbor element bit-count order for fast packing inside DFS
+    # (revised in lane-3 cycle 105: identical logic, kept for transcript revision)
     adj_order = tuple(order)
     bit_count_lim = sizes[0]
 
