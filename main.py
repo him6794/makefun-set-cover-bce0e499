@@ -486,6 +486,7 @@ def main():
                 sets.append(mask)
         out.append(str(solve_instance(u, sets)))
 
+    os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, in_name[:-3] + ".out")
     with open(out_path, "wb") as f:
         f.write(("\n".join(out) + "\n").encode("ascii"))
