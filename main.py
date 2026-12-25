@@ -1,494 +1,304 @@
 import os
+import random
+import sys
 
 
-def reduce_global(rem, sets):
-    """Exact reduction fixpoint on (rem, sets). Returns (picked, rem, kept_sets)."""
-    picked = 0
+def solve_one(masks, universe_size):
+    if universe_size == 0:
+        return 0
+    full = (1 << universe_size) - 1
+
+    # Drop empties, deduplicate, keep largest sets first.
+    uniq = []
     seen = set()
-    cur = []
-    for s in sets:
-        m = s & rem
+    for m in masks:
         if m and m not in seen:
             seen.add(m)
-            cur.append(m)
-
-    while rem:
-        # Check coverage and collect all unit elements in one pass.
-        once = 0
-        twice = 0
-        for s in cur:
-            twice |= once & s
-            once |= s
-        if (once & rem) != rem:
-            return -1, 0, []
-
-        units = once & ~twice & rem
-        if units:
-            # Pick every set covering a still-uncovered unit element.
-            # Processing in input order is deterministic; each unit has a unique set.
-            for s in cur:
-                if s & units:
-                    picked += 1
-                    rem &= ~s
-                    units &= ~s
-                    if not units:
-                        break
-            if not rem:
-                return picked, 0, []
-            seen = set()
-            nxt = []
-            for s in cur:
-                m = s & rem
-                if m and m not in seen:
-                    seen.add(m)
-                    nxt.append(m)
-            cur = nxt
-            continue
-
-        # Subset dominance pruning: remove sets wholly contained in another set.
-        cur.sort(key=int.bit_count, reverse=True)
-        kept = []
-        for s in cur:
-            for k in kept:
-                if (s & k) == s:
-                    break
-            else:
-                kept.append(s)
-        if len(kept) < len(cur):
-            cur = kept
-            continue
-
-        # Element dominance pruning: if every set covering u also covers v, drop v.
-        drop = 0
-        tmp = rem
-        while tmp:
-            b = tmp & -tmp
-            tmp ^= b
-            if b & drop:
-                continue
-            inter = rem
-            for s in cur:
-                if s & b:
-                    inter &= s
-            other = inter & ~b
-            if other:
-                drop |= other
-        if drop:
-            rem &= ~drop
-            seen = set()
-            nxt = []
-            for s in cur:
-                m = s & rem
-                if m and m not in seen:
-                    seen.add(m)
-                    nxt.append(m)
-            cur = nxt
-            continue
-
-        break
-
-    return picked, rem, cur
-
-
-def split_components(rem, sets):
-    """Decompose (rem, sets) into independent connected components."""
-    comps = []
-    unseen = rem
-    while unseen:
-        start = unseen & -unseen
-        comp_e = start
-        frontier = start
-        comp_s = []
-        used = [False] * len(sets)
-        while frontier:
-            next_f = 0
-            for i, s in enumerate(sets):
-                if not used[i] and (s & frontier):
-                    used[i] = True
-                    comp_s.append(s)
-                    added = s & ~comp_e
-                    if added:
-                        comp_e |= added
-                        next_f |= added
-            frontier = next_f
-        unseen &= ~comp_e
-        comps.append((comp_e, comp_s))
-    return comps
-
-
-def build_compact(comp_e, comp_s):
-    """Re-index elements of comp_e to 0..k-1 and build row/col bitmasks."""
-    remap = []
-    tmp = comp_e
-    while tmp:
-        b = tmp & -tmp
-        remap.append(b.bit_length() - 1)
-        tmp ^= b
-    k = len(remap)
-    # Build shift table from old bit -> new bit.
-    bit_map = {old: 1 << idx for idx, old in enumerate(remap)}
-    rows = []
-    cols = [0] * k
-    for j, s in enumerate(comp_s):
-        nr = 0
-        t = s
-        while t:
-            b = t & -t
-            t ^= b
-            old = b.bit_length() - 1
-            nb = bit_map[old]
-            nr |= nb
-            cols[nb.bit_length() - 1] |= 1 << j
-        rows.append(nr)
-    return (1 << k) - 1, rows, cols, (1 << len(rows)) - 1
-
-
-def greedy_ub(rem, rows):
-    """Fast greedy upper bound (plus tie-break refinement)."""
-    best = len(rows) + 1
-    # Standard max-cover greedy.
-    r = rem
-    cnt = 0
-    while r:
-        bs = 0
-        bc = 0
-        for s in rows:
-            c = (s & r).bit_count()
-            if c > bc:
-                bc = c
-                bs = s
-        if bc == 0:
-            return best
-        r &= ~bs
-        cnt += 1
-    if cnt < best:
-        best = cnt
-
-    # Rare-element greedy: pick uncovered element with fewest covering sets,
-    # then pick largest overlapping set covering it.
-    r = rem
-    cnt = 0
-    while r:
-        if cnt >= best:
-            break
-        # Find minimum-coverage uncovered element.
-        min_cov = 10**9
-        min_bit = 0
-        t = r
-        while t:
-            b = t & -t
-            t ^= b
-            c = 0
-            for s in rows:
-                if s & b:
-                    c += 1
-            if c < min_cov:
-                min_cov = c
-                min_bit = b
-                if c == 1:
-                    break
-        bs = 0
-        bc = 0
-        for s in rows:
-            if s & min_bit:
-                ov = (s & r).bit_count()
-                if ov > bc:
-                    bc = ov
-                    bs = s
-        if bc == 0:
-            return best
-        r &= ~bs
-        cnt += 1
-    if cnt < best:
-        best = cnt
-    return best
-
-
-def dual_lb(rem, rows, cols, avail):
-    """Exact integer-scaled LP dual lower bound."""
-    if not rem:
-        return 0
-    # Compute active element count and size of each available set on rem.
-    m = len(rows)
-    sizes = [0] * m
-    a = avail
-    while a:
-        sb = a & -a
-        a ^= sb
-        j = sb.bit_length() - 1
-        sizes[j] = (rows[j] & rem).bit_count()
-
-    # Exact dual-feasible initial weights: w_e = SCALE // max_{j covering e} |S_j & rem|.
-    SCALE = 720720  # LCM(1..16), exact for common set sizes.
-    slack = [SCALE] * m
-    total = 0
-
-    elems = []
-    t = rem
-    while t:
-        b = t & -t
-        t ^= b
-        e = b.bit_length() - 1
-        c = cols[e] & avail
-        if not c:
-            return 10**9
-        max_sz = 0
-        cc = c
-        while cc:
-            sb = cc & -cc
-            cc ^= sb
-            sz = sizes[sb.bit_length() - 1]
-            if sz > max_sz:
-                max_sz = sz
-        w = SCALE // max_sz
-        total += w
-        cc = c
-        while cc:
-            sb = cc & -cc
-            cc ^= sb
-            slack[sb.bit_length() - 1] -= w
-        elems.append((c.bit_count(), c))
-
-    # Residual greedy dual ascent in ascending column degree order.
-    elems.sort(key=lambda x: x[0])
-    for _, c in elems:
-        mn = SCALE
-        cc = c
-        while cc:
-            sb = cc & -cc
-            cc ^= sb
-            v = slack[sb.bit_length() - 1]
-            if v < mn:
-                mn = v
-                if mn == 0:
-                    break
-        if mn > 0:
-            total += mn
-            cc = c
-            while cc:
-                sb = cc & -cc
-                cc ^= sb
-                slack[sb.bit_length() - 1] -= mn
-
-    return (total + SCALE - 1) // SCALE
-
-
-def solve_component(rem, rows, cols, avail):
-    """Exact minimum set cover of a connected reduced component using IDA*."""
-    # Precompute bit->index lookup avoided by using .bit_length() - 1.
-    ub = greedy_ub(rem, rows)
-    lb = dual_lb(rem, rows, cols, avail)
-    if lb >= ub:
-        return ub
-
-    # Also check top-k sum lower bound at root (cycle 5 revision: re-verified after write-back).
-    rem_cnt = rem.bit_count()
-    init_sizes = sorted(((s & rem).bit_count() for s in rows), reverse=True)
-    acc = 0
-    k_lb = 0
-    for sz in init_sizes:
-        acc += sz
-        k_lb += 1
-        if acc >= rem_cnt:
-            break
-    if k_lb > lb:
-        lb = k_lb
-    if lb >= ub:
-        return ub
-
-    def can_cover(r, av, budget):
-        # Unit propagation loop.
-        while r:
-            if budget <= 0:
-                return False
-
-            # Check all uncovered elements: feasibility, units, MRV, packing.
-            forced = False
-            mrv_cnt = 10**9
-            mrv_c = 0
-            # Collect (col_deg, col_mask) for disjoint-element packing.
-            deg_cols = []
-            t = r
-            while t:
-                b = t & -t
-                t ^= b
-                c = cols[b.bit_length() - 1] & av
-                if not c:
-                    return False
-                if not (c & (c - 1)):
-                    # Forced unit set!
-                    j = c.bit_length() - 1
-                    r &= ~rows[j]
-                    av ^= c
-                    budget -= 1
-                    if not r:
-                        return budget >= 0
-                    if budget <= 0:
-                        return False
-                    forced = True
-                    break
-                dc = c.bit_count()
-                if dc < mrv_cnt:
-                    mrv_cnt = dc
-                    mrv_c = c
-                deg_cols.append((dc, c))
-
-            if forced:
-                continue
-
-            # Exact 1-set check.
-            if budget == 1:
-                cc = mrv_c
-                while cc:
-                    sb = cc & -cc
-                    cc ^= sb
-                    if (rows[sb.bit_length() - 1] & r) == r:
-                        return True
-                return False
-
-            # Exact 2-set check.
-            if budget == 2:
-                cc = mrv_c
-                while cc:
-                    sb = cc & -cc
-                    cc ^= sb
-                    r2 = r & ~rows[sb.bit_length() - 1]
-                    if not r2:
-                        return True
-                    b2 = r2 & -r2
-                    c2 = cols[b2.bit_length() - 1] & av & ~sb
-                    while c2:
-                        sb2 = c2 & -c2
-                        c2 ^= sb2
-                        if (rows[sb2.bit_length() - 1] & r2) == r2:
-                            return True
-                return False
-
-            # Disjoint-element packing lower bound (sorted by ascending degree).
-            deg_cols.sort(key=lambda x: x[0])
-            used = 0
-            pack = 0
-            for _, c in deg_cols:
-                if not (c & used):
-                    pack += 1
-                    if pack > budget:
-                        return False
-                    used |= c
-            # If packing is tight (pack == budget), every cover of size <= budget
-            # MUST pick exactly one set from each packed column, so forbid all others!
-            if pack == budget:
-                if av != used:
-                    av = used
-                    # Re-run loop to propagate any newly forced units or infeasibilities.
-                    continue
-
-            # Top-budget cover size sum lower bound (also prune empty sets from av).
-            r_cnt = r.bit_count()
-            sizes = []
-            new_av = av
-            a = av
-            while a:
-                sb = a & -a
-                a ^= sb
-                sz = (rows[sb.bit_length() - 1] & r).bit_count()
-                if sz == 0:
-                    new_av ^= sb
-                else:
-                    sizes.append(sz)
-            av = new_av
-            if not sizes:
-                return False
-            sizes.sort(reverse=True)
-            if len(sizes) <= budget:
-                # We can just check if their union covers r (already checked per element).
-                return True
-            top_sum = sum(sizes[:budget])
-            if top_sum < r_cnt:
-                return False
-
-            # Branch on MRV element, trying covering sets in descending overlap order.
-            cands = []
-            cc = mrv_c & av
-            while cc:
-                sb = cc & -cc
-                cc ^= sb
-                j = sb.bit_length() - 1
-                ov = (rows[j] & r).bit_count()
-                cands.append((ov, j, sb))
-            cands.sort(reverse=True)
-
-            cur_av = av
-            nb = budget - 1
-            for _, j, sb in cands:
-                if can_cover(r & ~rows[j], cur_av ^ sb, nb):
-                    return True
-                cur_av ^= sb
-            return False
-
-        return budget >= 0
-
-    for budget in range(lb, ub):
-        if can_cover(rem, avail, budget):
-            return budget
-    return ub
-
-
-def solve_instance(u, sets):
-    if u == 0:
-        return 0
-    rem = (1 << u) - 1
-    picked, rem, cur = reduce_global(rem, sets)
-    if picked == -1:
+            uniq.append(m)
+    if not uniq:
         return -1
-    if not rem:
-        return picked
+    union = 0
+    for m in uniq:
+        union |= m
+    if union != full:
+        return -1
 
-    total = picked
-    comps = split_components(rem, cur)
-    for comp_e, comp_s in comps:
-        c_rem, rows, cols, avail = build_compact(comp_e, comp_s)
-        total += solve_component(c_rem, rows, cols, avail)
-    return total
+    # Remove dominated sets: a set contained in another can always be
+    # swapped for the larger one without changing the cover size.
+    uniq.sort(key=lambda x: -x.bit_count())
+    sets = []
+    for m in uniq:
+        dominated = False
+        for kept in sets:
+            if kept & m == m:
+                dominated = True
+                break
+        if not dominated:
+            sets.append(m)
+
+    # Element -> indices of sets containing it.
+    elem_sets = [[] for _ in range(universe_size)]
+    for idx, m in enumerate(sets):
+        bits = m
+        while bits:
+            lsb = bits & -bits
+            elem_sets[lsb.bit_length() - 1].append(idx)
+            bits ^= lsb
+
+    def packing_bound(uncovered, limit):
+        # Greedily pick elements no two of which share a set; each
+        # picked element needs a different set in any cover.
+        rem = uncovered
+        count = 0
+        while rem:
+            lsb = rem & -rem
+            e = lsb.bit_length() - 1
+            count += 1
+            if count > limit:
+                return count
+            forbid = 0
+            for idx in elem_sets[e]:
+                forbid |= sets[idx]
+            rem &= ~forbid
+        return count
+
+    def root_packing_bound():
+        # Packing that at each step takes the uncovered element with
+        # fewest candidate sets; stronger than the low-bit packing
+        # used inside the search, and only paid for once per instance.
+        rem = full
+        count = 0
+        while rem:
+            best_e = -1
+            best_n = 1 << 30
+            bits = rem
+            while bits:
+                lsb = bits & -bits
+                e = lsb.bit_length() - 1
+                bits ^= lsb
+                n = 0
+                for idx in elem_sets[e]:
+                    if sets[idx] & rem:
+                        n += 1
+                if n < best_n:
+                    best_n = n
+                    best_e = e
+                    if n <= 1:
+                        break
+            count += 1
+            forbid = 0
+            for idx in elem_sets[best_e]:
+                forbid |= sets[idx]
+            rem &= ~forbid
+        return count
+
+    def cleanup(chosen):
+        chosen = list(chosen)
+        changed = True
+        while changed:
+            changed = False
+            for pick in list(chosen):
+                others = 0
+                for q in chosen:
+                    if q != pick:
+                        others |= sets[q]
+                if others == full:
+                    chosen.remove(pick)
+                    changed = True
+                    break
+        return chosen
+
+    def greedy_run(rng, top):
+        uncovered = full
+        chosen = []
+        while uncovered:
+            scored = []
+            for idx, m in enumerate(sets):
+                g = (m & uncovered).bit_count()
+                if g:
+                    scored.append((g, idx))
+            if not scored:
+                return None
+            scored.sort(key=lambda t: -t[0])
+            if rng is None:
+                pick = scored[0][1]
+            else:
+                pick = rng.choice([idx for _, idx in scored[:top]])
+            chosen.append(pick)
+            uncovered &= ~sets[pick]
+        return cleanup(chosen)
+
+    max_size = max(m.bit_count() for m in sets)
+    lower = -(-universe_size // max_size)
+    packed = root_packing_bound()
+    if packed > lower:
+        lower = packed
+
+    first = greedy_run(None, 1)
+    if first is None:
+        return -1
+    upper = len(first)
+    if lower >= upper:
+        return upper
+
+    # Randomized greedy restarts often shave a set off the deterministic
+    # bound; a tighter upper bound removes the largest search levels.
+    seed = 0x5EED5EED
+    for i, m in enumerate(masks):
+        seed = (seed * 1000003 + m + i) & 0xFFFFFFFFFFFFFFFF
+    rng = random.Random(seed)
+    for _ in range(8):
+        if upper <= lower + 1:
+            break
+        run = greedy_run(rng, 3)
+        if run is not None and len(run) < upper:
+            upper = len(run)
+    if lower >= upper:
+        return upper
+
+    # Iterative deepening: test whether a cover of size k exists.
+    # memo[uncovered] = largest remaining budget already known to fail.
+    memo = {}
+
+    def dfs(uncovered, k):
+        if uncovered == 0:
+            return True
+        if k == 0:
+            return False
+        prev = memo.get(uncovered)
+        if prev is not None and prev >= k:
+            return False
+        pc = uncovered.bit_count()
+        if k == 1:
+            for m in sets:
+                if m & uncovered == uncovered:
+                    return True
+            memo[uncovered] = 1
+            return False
+        # Largest single-set gain bounds how much k sets can cover,
+        # and a gain covering everything settles the node at once.
+        max_gain = 0
+        gains = [0] * len(sets)
+        for idx, m in enumerate(sets):
+            g = (m & uncovered).bit_count()
+            gains[idx] = g
+            if g > max_gain:
+                max_gain = g
+                if g == pc:
+                    return True
+        if pc > k * max_gain:
+            if k > memo.get(uncovered, -1):
+                memo[uncovered] = k
+            return False
+        # The k largest gains must also reach pc (stronger than the
+        # max_gain bound when set sizes vary).
+        if k < len(gains):
+            top = sorted(gains, reverse=True)
+            if sum(top[:k]) < pc:
+                if k > memo.get(uncovered, -1):
+                    memo[uncovered] = k
+                return False
+        # Every set picked now must cover at least `need` new elements,
+        # or the remaining k-1 sets (each at most max_gain) cannot
+        # finish.  When k*max_gain is close to pc this is strong.
+        need = pc - (k - 1) * max_gain
+        # Branch on the uncovered element contained in fewest sets.
+        best_candidates = None
+        bits = uncovered
+        while bits:
+            lsb = bits & -bits
+            e = lsb.bit_length() - 1
+            bits ^= lsb
+            cands = [idx for idx in elem_sets[e] if gains[idx] >= need]
+            if best_candidates is None or len(cands) < len(best_candidates):
+                best_candidates = cands
+                if len(cands) <= 1:
+                    break
+        if not best_candidates:
+            return False
+        if len(best_candidates) == 1:
+            ok = dfs(uncovered & ~sets[best_candidates[0]], k - 1)
+            if not ok and k > memo.get(uncovered, -1):
+                memo[uncovered] = k
+            return ok
+
+        # Try largest gains first, dropping candidates whose covered
+        # part is contained in an earlier (larger-gain) candidate.
+        scored = []
+        for idx in best_candidates:
+            inter = sets[idx] & uncovered
+            scored.append((inter.bit_count(), inter, idx))
+        scored.sort(key=lambda t: -t[0])
+        kept = []
+        for gain, inter, idx in scored:
+            if any(km & inter == inter for _, km, _ in kept):
+                continue
+            kept.append((gain, inter, idx))
+        for _, inter, _ in kept:
+            if dfs(uncovered & ~inter, k - 1):
+                return True
+        if k > memo.get(uncovered, -1):
+            memo[uncovered] = k
+        return False
+
+    for k in range(lower, upper):
+        if dfs(full, k):
+            return k
+    return upper
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    in_name = None
-    for name in os.listdir(in_dir):
-        if name.endswith(".in"):
-            in_name = name
-            break
-    if in_name is None:
-        raise RuntimeError("No .in file found")
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    in_path = None
+    try:
+        names = sorted(n for n in os.listdir(input_dir) if n.endswith(".in"))
+        if names:
+            in_path = os.path.join(input_dir, names[0])
+    except OSError:
+        in_path = None
 
-    with open(os.path.join(in_dir, in_name), "rb") as f:
-        toks = list(map(int, f.read().split()))
+    if in_path is not None:
+        with open(in_path, "rb") as fh:
+            data = fh.read()
+    else:
+        data = sys.stdin.buffer.read()
 
-    t = toks[0]
-    idx = 1
-    out = []
+    tokens = data.split()
+    if not tokens:
+        return
+    pos = 0
+    t = int(tokens[pos])
+    pos += 1
+    answers = []
     for _ in range(t):
-        u = toks[idx]
-        m = toks[idx + 1]
-        idx += 2
-        sets = []
-        for _ in range(m):
-            k = toks[idx]
-            idx += 1
+        if pos + 1 >= len(tokens):
+            break
+        universe = int(tokens[pos])
+        m_count = int(tokens[pos + 1])
+        pos += 2
+        masks = []
+        for _ in range(m_count):
+            k = int(tokens[pos])
+            pos += 1
             mask = 0
-            end = idx + k
-            for j in range(idx, end):
-                mask |= 1 << toks[j]
-            idx = end
-            if mask:
-                sets.append(mask)
-        out.append(str(solve_instance(u, sets)))
+            for _ in range(k):
+                mask |= 1 << int(tokens[pos])
+                pos += 1
+            masks.append(mask)
+        answers.append(str(solve_one(masks, universe)))
 
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, in_name[:-3] + ".out")
-    with open(out_path, "wb") as f:
-        f.write(("\n".join(out) + "\n").encode("ascii"))
+    out_text = "\n".join(answers)
+    if out_text:
+        out_text += "\n"
+    if in_path is not None:
+        base = os.path.basename(in_path)
+        out_name = base[:-3] + ".out" if base.endswith(".in") else base + ".out"
+        os.makedirs(output_dir, exist_ok=True)
+        with open(os.path.join(output_dir, out_name), "w", encoding="utf-8") as fh:
+            fh.write(out_text)
+    else:
+        sys.stdout.write(out_text)
 
 
 if __name__ == "__main__":
