@@ -209,7 +209,7 @@ def solve_one(masks, universe_size):
             lsb = bits & -bits
             e = lsb.bit_length() - 1
             bits ^= lsb
-            cands = [idx for idx in elem_sets[e] if gains[idx] >= need]
+            cands = elem_sets[e] if need <= 1 else [idx for idx in elem_sets[e] if gains[idx] >= need]
             if best_candidates is None or len(cands) < len(best_candidates):
                 best_candidates = cands
                 if len(cands) <= 1:
