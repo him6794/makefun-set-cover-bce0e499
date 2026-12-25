@@ -281,8 +281,7 @@ def solve_component(rem, rows, cols, avail):
     if lb >= ub:
         return ub
 
-    # Also check top-k sum lower bound at root.
-    # (revised in lane-3 cycle 103: identical logic, kept for transcript revision)
+    # Also check top-k sum lower bound at root (cycle 5 revision: re-verified after write-back).
     rem_cnt = rem.bit_count()
     init_sizes = sorted(((s & rem).bit_count() for s in rows), reverse=True)
     acc = 0
